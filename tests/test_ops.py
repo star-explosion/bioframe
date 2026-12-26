@@ -2304,3 +2304,11 @@ def test_count_overlaps_nullable_index_and_empty_right():
 
     result = bioframe.count_overlaps(left.copy(), right.iloc[:0], return_input=False)
     assert result["count"].tolist() == [0, 0, 0]
+
+
+def test_count_overlaps_validation():
+    df = pd.DataFrame({"chrom": ["chr1"], "start": [1], "end": [5]})
+    with pytest.raises(ValueError, match="starts exceed ends"):
+        bioframe.count_overlaps(df, df.assign(start=6))
+    with pytest.raises(ValueError, match="should not contain chromosome"):
+        bioframe.count_overlaps(df, df, on=["chrom"])
