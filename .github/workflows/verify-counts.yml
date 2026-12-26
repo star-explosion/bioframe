@@ -1,0 +1,160 @@
+name: Check count_overlaps against main and the previous PR revision
+on:
+  push:
+    branches: ['verify/counts-8f0187f']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8f0187f34ff280ae9fb1c42047cbfd2f92cb2d22
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify revisions
+        run: |
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 8f0187f34ff280ae9fb1c42047cbfd2f92cb2d22
+          test "$(git rev-parse HEAD^)" = ebf8f58b98bf74b18adb9089cec84b423201b855
+          test "$(git rev-parse HEAD^^)" = 95007ed6fc03b01005d75f95cac511b2df286854
+          git diff --check HEAD^^ HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the upstream test group
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group test -e . ruff==0.14.7
+          python -c 'import sys,pandas,numpy; print("ENV",sys.version.split()[0],pandas.__version__,numpy.__version__)'
+      - name: Compare the full suite with main and fail on any new failure
+        run: |
+          python -u - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          files = [Path('src/bioframe/ops.py'), Path('tests/test_ops.py')]
+          originals={p:p.read_bytes() for p in files}
+          results=[]
+          try:
+              for rev in ('HEAD^^','HEAD'):
+                  for path in files:
+                      path.write_bytes(subprocess.check_output(['git','show',rev+':'+str(path)]))
+                  report=Path(os.environ['RUNNER_TEMP'])/('base.xml' if results==[] else 'candidate.xml')
+                  print("INPUT",rev,subprocess.check_output(['git','rev-parse',rev],text=True).strip())
+                  proc=subprocess.run([sys.executable,'-m','pytest','-q','--tb=no','--junitxml='+str(report)],env=dict(os.environ,PYTHONHASHSEED='0'))
+                  assert proc.returncode in [0,1]
+                  cases=ET.parse(report).findall('.//testcase')
+                  assert len(cases)>=75 and not any(c.find('error') is not None for c in cases)
+                  state={c.get('classname')+'::'+c.get('name'):('fail' if c.find('failure') is not None else 'skip' if c.find('skipped') is not None else 'pass') for c in cases}
+                  results.append(state)
+                  print("CONTROL",rev,len(cases),{kind:list(state.values()).count(kind) for kind in ('pass','fail','skip')})
+          finally:
+              for p,v in originals.items():p.write_bytes(v)
+          a,b=results
+          assert a.keys() <= b.keys()
+          regressions=[k for k in b if b[k]!='pass' and a.get(k)!=b[k]]
+          print("CONTROL new failures or skips",regressions)
+          print("CONTROL recovered",[k for k in a if a[k]=='fail' and b[k]=='pass'])
+          assert not regressions
+          assert len(a)==75 and len(b)==77
+          assert not any(v!='pass' for k,v in b.items() if 'count_overlaps' in k)
+          print('CONTROL upstream default-column setup',[(k,v) for k,v in a.items() if 'test_update_default_colnames' in k])
+          PY
+      - name: Require all count_overlaps tests to pass under strict warnings
+        if: always()
+        run: pytest -q --tb=short tests/test_ops.py -k 'test_count_overlaps'
+      - name: Compare invalid inputs, count tables and resource use
+        if: always()
+        run: |
+          python -u - <<'PY'
+          import sys, statistics, subprocess, time, gc, tracemalloc
+          from pathlib import Path
+          import pandas as pd, numpy as np
+          import bioframe.ops as ops
+          src='src/bioframe/ops.py'
+          assert Path(ops.__file__).resolve()==Path(src).resolve()
+          def version(rev):
+              ns=vars(ops).copy()
+              exec(compile(subprocess.check_output(['git','show',rev+':'+src]),rev+'/ops.py','exec'),ns)
+              return ns['count_overlaps']
+          baseline,previous,current=version('HEAD^^'),version('HEAD^'),ops.count_overlaps
+          def frame(starts, width):
+              return pd.DataFrame(dict(chrom='chr1',start=starts,end=starts+width))
+          a=frame(np.arange(4),3)
+          def error(fn,x,y,kw):
+              try:
+                  fn(x.copy(),y.copy(),**kw)
+              except Exception as exc:
+                  return type(exc).__name__,str(exc)
+              return None
+          for x,y,kw in [(a,a.assign(start=7),{}),(a.assign(start=7),a,{}),(a,a.astype({'start':float}),{}),(a,a,dict(on=['chrom'])),(a,a,dict(on='strand')),(a,a,dict(on=['missing'])),(a,a.rename(columns={'chrom':'chr'}),dict(cols2=('chr','start','end'),on=['chr']))]:
+              errors=[error(fn,x,y,kw) for fn in (baseline,previous,current)]
+              print('CONTROL',errors[0], 'prior',errors[1], 'fix',errors[2])
+              assert errors[0] and errors[0]==errors[2]
+          rng=np.random.default_rng(250)
+          def generate(n):
+              x=frame(rng.integers(0,100,n),rng.integers(0,20,n))
+              x['chrom']=rng.choice(['chr1','chr2'],size=n)
+              x['strand']=rng.choice(['+','-'],size=n)
+              return x
+          checked=0
+          for n,m in [(0,0),(0,4),(1,1),(10,3),(2,11),(50,60)]:
+              for r in range(8):
+                  x,y=generate(n),generate(m)
+                  x.index=np.arange(n)[::-1]+10
+                  if r%2:
+                      y.index=pd.Index([i%3 if i%4 else pd.NA for i in range(m)],dtype='Int64')
+                  for on in [None,['strand']]:
+                      for ret in (True,False):
+                          kw=dict(on=on,return_input=ret)
+                          l1,l2=x.copy(),x.copy()
+                          before=baseline(l1,y.copy(),**kw)
+                          after=current(l2,y.copy(),**kw)
+                          pd.testing.assert_frame_equal(l1,l2,check_exact=True)
+                          pd.testing.assert_frame_equal(before,after,check_exact=True)
+                          checked+=1
+          print('CONTROL',checked,'random comparisons matched')
+          for n in (1,10):
+              x,y=generate(n),generate(0)
+              assert (current(x,y)['count']==0).all()
+          print('CONTROL empty right yields zero counts')
+          if sys.version_info[:2] in [(3,10),(3,13)]:
+              data=pd.read_csv('tests/test_data/jaspar.bed',sep='\t',header=None,usecols=[0,1,2],names=['chrom','start','end'])
+              for name,x,y in [('jaspar',data,data),('sparse',frame(np.arange(10000)*5,2),frame(np.arange(10000)*5+1,2)),('dense',frame(np.arange(10000),30),frame(np.arange(10000),30))]:
+                  funcs=[baseline,current]
+                  outputs=[fn(x.copy(),y.copy()) for fn in funcs]
+                  pd.testing.assert_frame_equal(*outputs,check_exact=True)
+                  ms=[[],[]]
+                  for r in range(8):
+                      for i in (r%2,1-r%2):
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          funcs[i](x.copy(),y.copy())
+                          ms[i].append((time.perf_counter_ns()-start)/1e6)
+                  peak=[]
+                  for fn in funcs:
+                      gc.collect()
+                      tracemalloc.start()
+                      fn(x.copy(),y.copy())
+                      peak.append(round(tracemalloc.get_traced_memory()[1]/2**20,3))
+                      tracemalloc.stop()
+                  before,after=map(statistics.median,ms)
+                  print('RESULT',name,len(x),int(outputs[0]['count'].sum()),'pairs, ms',round(before,3),round(after,3),'ratio',round(before/after,3),'peak MiB',peak)
+          PY
+      - name: Require the complete suite to pass on pandas 2.3.3
+        if: always()
+        run: |
+          python -m pip install 'pandas==2.3.3'
+          python -m pytest -q --tb=short
+      - name: Check style with the repository Ruff version
+        if: always()
+        run: |
+          ruff check src/bioframe/ops.py tests/test_ops.py
+          ruff format --check src/bioframe/ops.py tests/test_ops.py
