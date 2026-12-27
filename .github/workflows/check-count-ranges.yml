@@ -1,0 +1,225 @@
+name: Compare overlap range counts with main, the pair-based PR and direct enumeration
+on:
+  push:
+    branches: ['verify/overlap-ranges-8f0187f']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7025898098635fb3f4e221425065553968a4682d
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify revisions
+        run: |
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = 7025898098635fb3f4e221425065553968a4682d
+          test "$(git rev-parse HEAD^)" = 8f0187f34ff280ae9fb1c42047cbfd2f92cb2d22
+          test "$(git rev-parse HEAD^^^)" = 95007ed6fc03b01005d75f95cac511b2df286854
+          git diff --check HEAD^^^ HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the upstream test group
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group test -e . ruff==0.14.7
+          python -c 'import sys,pandas,numpy; print("ENV",sys.version.split()[0],pandas.__version__,numpy.__version__)'
+      - name: Compare the full suite with main and fail on any new failure
+        run: |
+          python -B -u - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          files = [Path('src/bioframe/ops.py'), Path('tests/test_ops.py'),Path('src/bioframe/core/arrops.py')]
+          originals={p:p.read_bytes() for p in files}
+          results=[]
+          try:
+              for rev in ('HEAD^^^','HEAD'):
+                  for path in files:
+                      path.write_bytes(subprocess.check_output(['git','show',rev+':'+str(path)]))
+                  report=Path(os.environ['RUNNER_TEMP'])/('base.xml' if results==[] else 'candidate.xml')
+                  print("INPUT",rev,subprocess.check_output(['git','rev-parse',rev],text=True).strip())
+                  proc=subprocess.run([sys.executable,'-m','pytest','-q','--tb=no','--junitxml='+str(report)],env=dict(os.environ,PYTHONHASHSEED='0',PYTHONPYCACHEPREFIX=str(report.parent/report.stem)))
+                  assert proc.returncode in [0,1]
+                  cases=ET.parse(report).findall('.//testcase')
+                  assert len(cases)>=75 and not any(c.find('error') is not None for c in cases)
+                  state={c.get('classname')+'::'+c.get('name'):('fail' if c.find('failure') is not None else 'skip' if c.find('skipped') is not None else 'pass') for c in cases}
+                  results.append(state)
+                  print("CONTROL",rev,len(cases),{kind:list(state.values()).count(kind) for kind in ('pass','fail','skip')})
+          finally:
+              for p,v in originals.items():p.write_bytes(v)
+          a,b=results
+          assert a.keys() <= b.keys()
+          regressions=[k for k in b if b[k]!='pass' and a.get(k)!=b[k]]
+          print("CONTROL new failures or skips",regressions)
+          print("CONTROL recovered",[k for k in a if a[k]=='fail' and b[k]=='pass'])
+          assert not regressions
+          assert len(a)==75 and len(b)==78
+          assert not any(v!='pass' for k,v in b.items() if 'count_overlaps' in k)
+          print('CONTROL upstream default-column setup',[(k,v) for k,v in a.items() if 'test_update_default_colnames' in k])
+          PY
+      - name: Require all count_overlaps tests to pass under strict warnings
+        if: always()
+        run: pytest -q --tb=short tests/test_ops.py -k 'test_count_overlaps'
+      - uses: actions/checkout@v4
+        if: matrix.python == '3.10' || matrix.python == '3.13'
+        with:
+          repository: daler/gffutils
+          ref: 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          path: fixture
+          sparse-checkout: gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Compare invalid inputs, count tables and resource use
+        if: always()
+        run: |
+          python -B -u - <<'PY'
+          import sys, statistics, subprocess, time, gc, tracemalloc
+          from pathlib import Path
+          import pandas as pd, numpy as np
+          import bioframe.ops as ops
+          src='src/bioframe/ops.py'
+          assert Path(ops.__file__).resolve()==Path(src).resolve()
+          def version(rev):
+              ns=vars(ops).copy()
+              exec(compile(subprocess.check_output(['git','show',rev+':'+src]),rev+'/ops.py','exec'),ns)
+              import types
+              module=types.ModuleType('bioframe.core.arrops')
+              module.__package__='bioframe.core'
+              apath='src/bioframe/core/arrops.py'
+              exec(compile(subprocess.check_output(['git','show',rev+':'+apath]),rev+'/arrops.py','exec'),module.__dict__)
+              ns['arrops']=module
+              return ns['count_overlaps']
+          baseline,previous,current=version('HEAD^^^'),version('HEAD^'),ops.count_overlaps
+          def frame(starts, width):
+              return pd.DataFrame(dict(chrom='chr1',start=starts,end=starts+width))
+          a=frame(np.arange(4),3)
+          def error(fn,x,y,kw):
+              try:
+                  fn(x.copy(),y.copy(),**kw)
+              except Exception as exc:
+                  return type(exc).__name__,str(exc)
+              return None
+          for x,y,kw in [(a,a.assign(start=7),{}),(a.assign(start=7),a,{}),(a,a.astype({'start':float}),{}),(a,a,dict(on=['chrom'])),(a,a,dict(on='strand')),(a,a,dict(on=['missing'])),(a,a.rename(columns={'chrom':'chr'}),dict(cols2=('chr','start','end'),on=['chr']))]:
+              errors=[error(fn,x,y,kw) for fn in (baseline,previous,current)]
+              print('CONTROL',errors[0], 'prior',errors[1], 'fix',errors[2])
+              assert errors[0] and errors[0]==errors[2]
+          rng=np.random.default_rng(250)
+          def generate(n):
+              x=frame(rng.integers(0,100,n),rng.integers(0,20,n))
+              x['chrom']=rng.choice(['chr1','chr2'],size=n)
+              x['strand']=rng.choice(['+','-'],size=n)
+              return x
+          checked=0
+          for n,m in [(0,0),(0,4),(1,1),(10,3),(2,11),(50,60)]:
+              for r in range(8):
+                  x,y=generate(n),generate(m)
+                  x.index=np.arange(n)[::-1]+10
+                  if r%2:
+                      y.index=pd.Index([i%3 if i%4 else pd.NA for i in range(m)],dtype='Int64')
+                  for on in [None,['strand']]:
+                      for ret in (True,False):
+                          kw=dict(on=on,return_input=ret)
+                          l1,l2=x.copy(),x.copy()
+                          before=baseline(l1,y.copy(),**kw)
+                          after=current(l2,y.copy(),**kw)
+                          pd.testing.assert_frame_equal(l1,l2,check_exact=True)
+                          pd.testing.assert_frame_equal(before,after,check_exact=True)
+                          checked+=1
+          print('CONTROL',checked,'random comparisons matched')
+          for n in (1,10):
+              x,y=generate(n),generate(0)
+              assert (current(x,y)['count']==0).all()
+          print('CONTROL empty right yields zero counts')
+          import itertools
+          assert Path(ops.arrops.__file__).read_bytes()==subprocess.check_output(['git','show','HEAD:src/bioframe/core/arrops.py'])
+          assert Path(src).read_bytes()==subprocess.check_output(['git','show','HEAD:'+src])
+          legacy=baseline.__globals__['arrops']
+          checked=0
+          for n,m in [(0,0),(0,5),(8,0),(3,5),(15,33),(120,176)]:
+              for dtype in [np.int8,np.uint8,np.int16,np.int64,np.uint64]:
+                  u=rng.integers(0,64,size=n,dtype=dtype)
+                  v=rng.integers(0,64,size=m,dtype=dtype)
+                  x=u+rng.integers(0,25,size=n,dtype=dtype)
+                  y=v+rng.integers(0,25,size=m,dtype=dtype)
+                  for closed,sort in itertools.product([False,True], repeat=2):
+                      ref=legacy.overlap_intervals(u,x,v,y,closed=closed,sort=sort)
+                      actual=ops.arrops.overlap_intervals(u,x,v,y,closed=closed,sort=sort)
+                      for i in range(2):np.testing.assert_array_equal(ref[i],actual[i],strict=True)
+                      checked+=1
+          print("CONTROL",checked,"overlap_intervals checks including closed and sort")
+          checked=0
+          for dtype in ['Int64','UInt32','int8','uint8','int32','int64']:
+              for n,m in [(71,39),(7,16),(3,1),(1,13)]:
+                  for rep in range(4):
+                      x,y=generate(n),generate(m)
+                      for z in [x,y]:
+                          z['chrom']=pd.Categorical(z.chrom,categories=['chr1','chr2','chr3'])
+                          z['end']=z['end'].astype(dtype)
+                          z['start']=z['start'].astype(dtype)
+                      y.index=pd.Index([None if rep==1 or i%3==0 else i%7 for i in range(m)],dtype='Int64')
+                      for on in [None,['strand']]:
+                          a=x.copy()
+                          res=current(a,y.copy(),on=on)
+                          pd.testing.assert_frame_equal(res,previous(x.copy(),y.copy(),on=on),check_exact=True)
+                          def points(z):
+                              return [(c,int(i),max(int(j),int(i)+1),s if on else None)for c,i,j,s in z.itertuples(index=False,name=None)]
+                          ys=points(y[y.index.notna()])
+                          expect=[sum(c==d and st==t and i<l and j>k for d,k,l,t in ys) for c,i,j,st in points(x)]
+                          np.testing.assert_array_equal(expect,res['count'].to_numpy())
+                          checked+=1
+          print('CONTROL',checked,'direct integer comparisons, repeated and missing indices, nullable, categorical and grouped inputs')
+          if sys.version_info[:2] in [(3,10),(3,13)]:
+              data=pd.read_csv('tests/test_data/jaspar.bed',sep='\t',header=None,usecols=[0,1,2],names=['chrom','start','end'])
+              raw=pd.read_csv('fixture/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff',sep='\t',header=None,comment='#',usecols=[0,2,3,4,6],names=['chrom','feature','start','end','strand'])
+              raw['start']-=1
+              print('INPUT features',len(raw),raw.feature.value_counts().head(6).to_dict())
+              genes=raw.loc[raw.feature=='gene'].copy()
+              assert len(raw)==49981 and len(genes)==631
+              for name,x,y,on in [('jaspar',data,data,None),('genes',genes,raw,['strand']),('dmel',raw,raw,None),('sparse',frame(np.arange(10000)*5,2),frame(np.arange(10000)*5+1,2),None),('dense',frame(np.arange(10000),30),frame(np.arange(10000),30),None)]:
+                  funcs=[baseline,previous,current]
+                  outputs=[fn(x.copy(),y.copy(),on=on) for fn in funcs]
+                  for z in outputs[1:]:pd.testing.assert_frame_equal(outputs[0],z,check_exact=True)
+                  samples=[[],[],[]]
+                  for order in list(itertools.permutations(range(3)))*2:
+                      for k in order:
+                          gc.collect()
+                          t=time.perf_counter_ns()
+                          funcs[k](x.copy(),y.copy(),on=on)
+                          samples[k].append((time.perf_counter_ns()-t)/1e6)
+                  peaks=[]
+                  for f in funcs:
+                      gc.collect()
+                      tracemalloc.start()
+                      f(x.copy(),y.copy(),on=on)
+                      peaks.append(round(tracemalloc.get_traced_memory()[1]/2**20,3))
+                      tracemalloc.stop()
+                  print('RESULT',name,len(x),len(y),int(outputs[0]['count'].sum()),'ms',[round(statistics.median(s),3) for s in samples],'tracemalloc MiB',peaks)
+              for n in [1000,10000,100000]:
+                  x=frame(np.arange(n),n+1)
+                  tracemalloc.start()
+                  answer=current(x.copy(),x.copy())
+                  peak=tracemalloc.get_traced_memory()[1]/2**20
+                  tracemalloc.stop()
+                  assert (answer['count']==n).all()
+                  print('RESULT fully nested',n,n*n,'pairs',round(peak,3),'MiB candidate only')
+          PY
+      - name: Require the complete suite to pass on pandas 2.3.3
+        if: always()
+        run: |
+          python -m pip install 'pandas==2.3.3'
+          python -m pytest -q --tb=short
+      - name: Check style with the repository Ruff version
+        if: always()
+        run: |
+          ruff check src/bioframe/ops.py src/bioframe/core/arrops.py tests/test_ops.py
+          ruff format --diff src/bioframe/ops.py src/bioframe/core/arrops.py tests/test_ops.py
