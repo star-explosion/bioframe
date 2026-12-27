@@ -1,0 +1,123 @@
+name: Validate interval operations, endpoint counts and peak process memory
+on:
+  push:
+    branches: ['verify/overlap-operations-7025898']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7025898098635fb3f4e221425065553968a4682d
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: daler/gffutils
+          ref: 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          path: fixture
+          sparse-checkout: gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Check the candidate and upstream versions and install test dependencies
+        run: |
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = 7025898098635fb3f4e221425065553968a4682d
+          test "$(git rev-parse HEAD^)" = 8f0187f34ff280ae9fb1c42047cbfd2f92cb2d22
+          test "$(git rev-parse HEAD^^^)" = 95007ed6fc03b01005d75f95cac511b2df286854
+          test "$(git -C fixture rev-parse HEAD)" = 6b84330f472dd2b4c69e36f319da7ade95bd5961
+          python -m pip install --upgrade pip
+          python -m pip install --group test -e . numpy==2.5.5 'pandas==${{ matrix.pandas }}'
+      - name: Verify public interfaces and count real intervals independently
+        env:
+          PYTHONHASHSEED: '0'
+        run: |
+          cat > compare_ranges.py <<'PY'
+          import platform, os, sys, bisect, statistics, time, subprocess
+          from pathlib import Path
+          from collections import defaultdict
+          import pandas as pd
+          import numpy as np
+          import bioframe.ops as ops
+          print('ENV',platform.python_version(),np.__version__,pd.__version__,flush=True)
+          rev=sys.argv[1]
+          for module,rel in [(ops,'ops.py'),(ops.arrops,'core/arrops.py')]:
+              path=Path('src/bioframe')/rel
+              assert Path(module.__file__).resolve()==path.resolve()
+              assert path.read_bytes()==subprocess.check_output(['git','show',rev+':'+str(path)])
+          raw=pd.read_csv('fixture/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff',sep='\t',header=None,comment='#',usecols=[0,2,3,4,6],names=['chrom','feature','start','end','strand'])
+          raw['start']-=1
+          assert len(raw)==49981
+          if len(sys.argv)>2:
+              a=raw.copy()
+              b=raw.copy()
+              answer=ops.count_overlaps(a,b)
+              assert answer['count'].sum()==3005709
+              assert np.array_equal(answer['count'].to_numpy(),np.load('truth.npy'))
+              print('RESULT VmHWM',rev,next(l.strip() for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')))
+              sys.exit(0)
+          if rev=='HEAD':
+              def validate(x,y,stranded):
+                  starts=defaultdict(list)
+                  ends=defaultdict(list)
+                  for chrom,feature,i,j,s in y.itertuples(index=False,name=None):
+                      key=chrom,s if stranded else None
+                      starts[key].append(int(i))
+                      ends[key].append(max(int(i)+1,int(j)))
+                  for key in starts:
+                      starts[key].sort()
+                      ends[key].sort()
+                  expected=[]
+                  for chrom,feature,i,j,s in x.itertuples(index=False,name=None):
+                      key=chrom,s if stranded else None
+                      expected.append(bisect.bisect_left(starts[key],max(int(i)+1,int(j)))-bisect.bisect_right(ends[key],int(i)))
+                  actual=ops.count_overlaps(x.copy(),y.copy(),on=['strand'] if stranded else None)
+                  np.testing.assert_array_equal(actual['count'].to_numpy(),expected)
+                  print('RESULT endpoint counts',len(x),len(y),stranded,sum(expected))
+                  return expected
+              np.save('truth.npy',validate(raw,raw,False))
+              validate(raw[raw.feature=='gene'],raw,True)
+              validate(raw.sample(frac=1,random_state=2),raw[raw.feature=='exon'],True)
+          rng=np.random.default_rng(250)
+          def generate(n,rename):
+              start=rng.integers(0,45,n)
+              df=pd.DataFrame(dict(chrom=rng.choice(['c1','c2','c3'],n),start=start,end=start+rng.integers(0,9,n),strand=rng.choice(['+','-'],n),kind=rng.integers(0,3,n)))
+              df.index=rng.permutation(n)+3
+              if rename:df.columns=['chr','lo','hi','strand','kind']
+              return df
+          rows=[]
+          for rep in range(12):
+              x,y=generate(31,False),generate(29,True)
+              for on in [None,['strand'],['strand','kind']]:
+                  kw=dict(cols2=('chr','lo','hi'),on=on)
+                  for how in ['inner','left','right','outer']:
+                      rows.append(ops.overlap(x.copy(),y.copy(),how=how,return_index=True,return_overlap=True,**kw))
+                  rows.append(ops.setdiff(x.copy(),y.copy(),**kw))
+          if rev=='HEAD':
+              for a,b in zip(rows,pd.read_pickle('expected.pkl'),strict=True):
+                  pd.testing.assert_frame_equal(a,b,check_exact=True)
+              print('CONTROL',len(rows),'overlap and setdiff frames,dtypes,indexes and ordering identical')
+          else:
+              pd.to_pickle(rows,'expected.pkl')
+          PY
+          files="src/bioframe/core/arrops.py src/bioframe/ops.py"
+          git restore --source=HEAD^^^ -- $files
+          python -B compare_ranges.py HEAD^^^
+          git restore --source=HEAD -- $files
+          python -B compare_ranges.py HEAD
+          for rev in HEAD^^^ HEAD^ HEAD HEAD^ HEAD HEAD^^^ HEAD HEAD^^^ HEAD^; do
+            git restore --source="$rev" -- $files
+            python -B compare_ranges.py "$rev" memory
+          done
+          git restore --source=HEAD -- $files
+          git diff --exit-code HEAD -- $files
