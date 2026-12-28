@@ -1,0 +1,111 @@
+name: Compare strict, isolated and diagnostic pandas 3 results with main
+on:
+  push:
+    branches: ['verify/overlap-pandas3-diag-7025898']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['3.0.2', '3.1.2']
+    env:
+      PANDAS: ${{ matrix.pandas }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7025898098635fb3f4e221425065553968a4682d
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify revisions
+        run: |
+          git log -4 --format=%H
+          test "$(git rev-parse HEAD)" = 7025898098635fb3f4e221425065553968a4682d
+          test "$(git rev-parse HEAD^)" = 8f0187f34ff280ae9fb1c42047cbfd2f92cb2d22
+          test "$(git rev-parse HEAD^^^)" = 95007ed6fc03b01005d75f95cac511b2df286854
+          git diff --check HEAD^^^ HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the upstream test group
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group test -e . "pandas==$PANDAS" "numpy==2.5.5"
+          python -c 'import sys,pandas,numpy; print("ENV",sys.version.split()[0],pandas.__version__,numpy.__version__)'
+      - name: Compare the unmodified suite and isolate the default-column test
+        shell: bash
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/main" HEAD^^^
+          python -u - <<'PY'
+          import os, subprocess, sys, platform, json
+          from collections import Counter
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          import pandas as pd, numpy as np
+          print("ENV",platform.python_version(),pd.__version__,np.__version__)
+          assert pd.__version__==os.environ["PANDAS"]
+          tmp=Path(os.environ['RUNNER_TEMP'])
+          target="tests/test_core_specs.py::test_update_default_colnames"
+          def run(label,path,mode,args):
+              report=tmp/(label+'-'+mode+'.xml')
+              env=dict(os.environ,PYTHONPATH=str(path/'src'),PYTHONHASHSEED='0',PYTHONDONTWRITEBYTECODE='1')
+              cmd=[sys.executable,'-m','pytest','-q','--tb=short','--junitxml='+str(report),*args]
+              p=subprocess.run(cmd,cwd=path,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              if p.returncode not in (0,1) or not report.exists():
+                  print(p.stdout[-2000:])
+                  raise RuntimeError(['pytest',p.returncode])
+              cases=ET.parse(report).findall('.//testcase')
+              out={}
+              for case in cases:
+                  key=case.get('classname')+'::'+case.get('name')
+                  assert key not in out and case.find('error') is None and case.find('skipped') is None,key
+                  failure=case.find('failure')
+                  out[key]='pass' if failure is None else failure.get('message','FAIL').splitlines()[0]
+                  if failure is not None and 'Pandas4Warning:' not in out[key] and mode in ('separate','diagnostic'):
+                      print('DETAIL',label,mode,key,repr(failure.text)[:670])
+              print('RESULT',label,mode,len(out),'passed',sum(v=='pass' for v in out.values()),'failed',sum(v!='pass' for v in out.values()))
+              if mode=='single':
+                  print('CONTROL',label,mode,str(out)[:360])
+                  print(p.stdout[:1200])
+              if mode in ('strict','separate','diagnostic'):
+                  print('CONTROL',label,mode,'types',Counter(v.split(':')[0] for v in out.values()))
+                  print('CONTROL',label,mode,'failures',[k for k,v in out.items() if v!='pass'])
+              if mode=='diagnostic':
+                  print('CONTROL warnings',label,sorted(set(l.split('Pandas4Warning: ')[1][:65]for l in p.stdout.splitlines()if 'Pandas4Warning: 'in l))[:15])
+              return out
+          all_runs={}
+          for label,path in [('base',tmp/'main'),('pr',Path.cwd())]:
+              env=dict(os.environ,PYTHONPATH=str(path/'src'))
+              probe=subprocess.check_output([sys.executable,'-c','import bioframe; print(bioframe.__file__)'],env=env,cwd=path,text=True).strip()
+              assert Path(probe).samefile(path/'src/bioframe/__init__.py')
+              print('INPUT',label,subprocess.check_output(['git','rev-parse','HEAD'],cwd=path,text=True).strip(),probe)
+              rows=all_runs[label]={}
+              strict=rows['strict']=run(label,path,'strict',[])
+              assert len(strict)==(75 if label=='base' else 78)
+              if pd.__version__ in ('3.0.2','3.1.2'):
+                  first=run(label,path,'single',[target])
+                  others=run(label,path,'separate',['--deselect='+target])
+                  assert len(first)==1 and not (first.keys() & others.keys())
+                  rows['isolated']=first|others
+                  print('CHECK',label,'recovered in separate process',[key for key,v in others.items() if v=='pass' and strict[key]!='pass'])
+                  rows['diagnostic']=run(label,path,'diagnostic',['-W','default::pandas.errors.Pandas4Warning'])
+              for mode,data in rows.items():
+                  assert set(data)==set(strict)
+                  failed=[k for k,v in data.items() if v!='pass']
+                  if mode=='diagnostic':
+                      for k in failed:print('CONTROL remaining',label,k,data[k][:135])
+                  print('CHECK',label,mode,'count_overlaps',[(k,v[:75])for k,v in data.items() if 'test_count_overlaps' in k])
+          for mode,a in all_runs['base'].items():
+              b=all_runs['pr'][mode]
+              assert a.keys()<=b.keys()
+              regress=[k for k in b if b[k]!='pass' and a.get(k,'pass')=='pass']
+              print('CHECK',mode,'new failures',regress)
+              assert not regress
+              assert all(v=='pass' for k,v in b.items()if 'test_count_overlaps' in k)
+              changes=[k for k,v in a.items() if v!='pass' and b[k]!=v and b[k]!='pass']
+              print('CHECK',mode,'failure changes',[(k,a[k][:100],b[k][:100])for k in changes])
+              print('CHECK',mode,'recovered',[k for k,v in a.items() if v!='pass' and b[k]=='pass'])
+          PY
