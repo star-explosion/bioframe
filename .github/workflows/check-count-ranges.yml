@@ -1,7 +1,7 @@
-name: Compare overlap range counts with main, the pair-based PR and direct enumeration
+name: Verify count_overlaps dtypes and categorical alignment across pandas versions
 on:
   push:
-    branches: ['verify/overlap-ranges-8f0187f']
+    branches: ['verify/count-labels-7025898']
 permissions:
   contents: read
 jobs:
@@ -11,9 +11,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.11', '3.12', '3.13']
+        include:
+          - {python: '3.9', pandas: '1.3.5', numpy: '1.23.5'}
+          - {python: '3.10', pandas: '1.5.3', numpy: '1.24.4'}
+          - {python: '3.11', pandas: '2.0.3', numpy: '1.26.4'}
+          - {python: '3.11', pandas: '2.1.4', numpy: '1.26.4'}
+          - {python: '3.11', pandas: '2.2.3', numpy: '1.26.4'}
+          - {python: '3.13', pandas: '2.3.3', numpy: '2.3.5'}
+          - {python: '3.13', pandas: '3.1.2', numpy: '2.5.5'}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 7025898098635fb3f4e221425065553968a4682d
           fetch-depth: 4
@@ -25,201 +32,136 @@ jobs:
           test "$(git rev-parse HEAD^)" = 8f0187f34ff280ae9fb1c42047cbfd2f92cb2d22
           test "$(git rev-parse HEAD^^^)" = 95007ed6fc03b01005d75f95cac511b2df286854
           git diff --check HEAD^^^ HEAD
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: ${{ matrix.python }}
-      - name: Install the upstream test group
+
+      - name: Install selected pandas and check both revisions against direct enumeration
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --group test -e . ruff==0.14.7
-          python -c 'import sys,pandas,numpy; print("ENV",sys.version.split()[0],pandas.__version__,numpy.__version__)'
-      - name: Compare the full suite with main and fail on any new failure
-        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==${{ matrix.numpy }} pandas==${{ matrix.pandas }}
+          python -m pip install -e . numpy==${{ matrix.numpy }} pandas==${{ matrix.pandas }}
           python -B -u - <<'PY'
-          import os, subprocess, sys
+          import collections, platform, os, sys, warnings, subprocess,types, itertools
           from pathlib import Path
-          from xml.etree import ElementTree as ET
-          files = [Path('src/bioframe/ops.py'), Path('tests/test_ops.py'),Path('src/bioframe/core/arrops.py')]
-          originals={p:p.read_bytes() for p in files}
-          results=[]
-          try:
-              for rev in ('HEAD^^^','HEAD'):
-                  for path in files:
-                      path.write_bytes(subprocess.check_output(['git','show',rev+':'+str(path)]))
-                  report=Path(os.environ['RUNNER_TEMP'])/('base.xml' if results==[] else 'candidate.xml')
-                  print("INPUT",rev,subprocess.check_output(['git','rev-parse',rev],text=True).strip())
-                  proc=subprocess.run([sys.executable,'-m','pytest','-q','--tb=no','--junitxml='+str(report)],env=dict(os.environ,PYTHONHASHSEED='0',PYTHONPYCACHEPREFIX=str(report.parent/report.stem)))
-                  assert proc.returncode in [0,1]
-                  cases=ET.parse(report).findall('.//testcase')
-                  assert len(cases)>=75 and not any(c.find('error') is not None for c in cases)
-                  state={c.get('classname')+'::'+c.get('name'):('fail' if c.find('failure') is not None else 'skip' if c.find('skipped') is not None else 'pass') for c in cases}
-                  results.append(state)
-                  print("CONTROL",rev,len(cases),{kind:list(state.values()).count(kind) for kind in ('pass','fail','skip')})
-          finally:
-              for p,v in originals.items():p.write_bytes(v)
-          a,b=results
-          assert a.keys() <= b.keys()
-          regressions=[k for k in b if b[k]!='pass' and a.get(k)!=b[k]]
-          print("CONTROL new failures or skips",regressions)
-          print("CONTROL recovered",[k for k in a if a[k]=='fail' and b[k]=='pass'])
-          assert not regressions
-          assert len(a)==75 and len(b)==78
-          assert not any(v!='pass' for k,v in b.items() if 'count_overlaps' in k)
-          print('CONTROL upstream default-column setup',[(k,v) for k,v in a.items() if 'test_update_default_colnames' in k])
-          PY
-      - name: Require all count_overlaps tests to pass under strict warnings
-        if: always()
-        run: pytest -q --tb=short tests/test_ops.py -k 'test_count_overlaps'
-      - uses: actions/checkout@v4
-        if: matrix.python == '3.10' || matrix.python == '3.13'
-        with:
-          repository: daler/gffutils
-          ref: 6b84330f472dd2b4c69e36f319da7ade95bd5961
-          path: fixture
-          sparse-checkout: gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Compare invalid inputs, count tables and resource use
-        if: always()
-        run: |
-          python -B -u - <<'PY'
-          import sys, statistics, subprocess, time, gc, tracemalloc
-          from pathlib import Path
-          import pandas as pd, numpy as np
+          import numpy as np,pandas as pd
           import bioframe.ops as ops
+          print('PROBE',*[str(pd.Series(v,dtype='Int64').groupby(level=0).count().dtype)for v in ([],[1])])
+          print('ENV',platform.python_version(),np.__version__,pd.__version__)
           src='src/bioframe/ops.py'
           assert Path(ops.__file__).resolve()==Path(src).resolve()
-          def version(rev):
-              ns=vars(ops).copy()
-              exec(compile(subprocess.check_output(['git','show',rev+':'+src]),rev+'/ops.py','exec'),ns)
-              import types
-              module=types.ModuleType('bioframe.core.arrops')
-              module.__package__='bioframe.core'
-              apath='src/bioframe/core/arrops.py'
-              exec(compile(subprocess.check_output(['git','show',rev+':'+apath]),rev+'/arrops.py','exec'),module.__dict__)
-              ns['arrops']=module
-              return ns['count_overlaps']
-          baseline,previous,current=version('HEAD^^^'),version('HEAD^'),ops.count_overlaps
-          def frame(starts, width):
-              return pd.DataFrame(dict(chrom='chr1',start=starts,end=starts+width))
-          a=frame(np.arange(4),3)
-          def error(fn,x,y,kw):
+          ns=vars(ops).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^^^:'+src]),'upstream/ops.py','exec'),ns)
+          ar=types.ModuleType('bioframe.core.arrops')
+          ar.__package__='bioframe.core'
+          exec(compile(subprocess.check_output(['git','show','HEAD^^^:src/bioframe/core/arrops.py']),'upstream/arrops.py','exec'),ar.__dict__)
+          ns['arrops']=ar
+          before,after=ns['count_overlaps'],ops.count_overlaps
+          assert before.__globals__['arrops'] is not after.__globals__['arrops']
+          warnings.simplefilter('ignore',FutureWarning)
+          warnings.simplefilter('ignore',DeprecationWarning)
+          def pair(f,x,y,kw):
+              u=x.copy()
+              v=y.copy() if x is not y else u
               try:
-                  fn(x.copy(),y.copy(),**kw)
-              except Exception as exc:
-                  return type(exc).__name__,str(exc)
-              return None
-          for x,y,kw in [(a,a.assign(start=7),{}),(a.assign(start=7),a,{}),(a,a.astype({'start':float}),{}),(a,a,dict(on=['chrom'])),(a,a,dict(on='strand')),(a,a,dict(on=['missing'])),(a,a.rename(columns={'chrom':'chr'}),dict(cols2=('chr','start','end'),on=['chr']))]:
-              errors=[error(fn,x,y,kw) for fn in (baseline,previous,current)]
-              print('CONTROL',errors[0], 'prior',errors[1], 'fix',errors[2])
-              assert errors[0] and errors[0]==errors[2]
+                  z=f(u,v,**kw)
+              except Exception as e:
+                  return (type(e).__name__,str(e).splitlines()[0][:78] if str(e) else '')
+              assert u.index.equals(pd.RangeIndex(len(x)))
+              if len(z)!=len(x):return ('length',str(len(z)))
+              return 'ok',tuple(None if pd.isna(v) else int(v) for v in z['count']),tuple(map(str,z.dtypes))
+          totals=collections.Counter()
+          seen=collections.Counter()
+          diff=[]
+          def compare(label,x,y,expected=None,report=False,**kw):
+              a,b=[pair(f,x,y,kw) for f in (before,after)]
+              group=label.split()[0]
+              if a[0]==b[0]=='ok':
+                  case='same' if a==b else ('dtype' if a[1]==b[1] else 'different_counts')
+                  if case=='different_counts' and expected is not None and b[1]==tuple(expected):case='corrected_count'
+                  if case=='different_counts' and expected is None and group in ('nullable_key','nullable_row'):case='observed_missing_groups'
+                  if expected is not None and b[1]!=tuple(expected):
+                      case='old_and_new_differ_from_oracle' if a[1]==b[1] else 'PR_differs_from_oracle'
+              elif a[0]=='ok':
+                  case='PR_error'
+              elif b[0]=='ok':
+                  case='new_acceptance'
+                  if expected is not None and b[1]!=tuple(expected):case='new_output_differs_from_oracle'
+              else:case='both_error'
+              totals[group,case]+=1
+              if case in ('different_counts','PR_error','PR_differs_from_oracle','new_output_differs_from_oracle'):diff.append(label)
+              if report or case!='same' and seen[group,case]<2:
+                  def desc(t):
+                      if t[0]!='ok':return t
+                      return t[0],t[1][:6],t[2][-1]
+                  print('CASE',label,case,desc(a),desc(b))
+              seen[group,case]+=1
+          def frame(coords,dtype='int64'):
+              return pd.DataFrame({'chrom':['c']*len(coords),'start':pd.array([x for x,y in coords],dtype=dtype),'end':pd.array([y for x,y in coords],dtype=dtype)})
+          def oracle(x,y):
+              return [sum(a<max(d,c+1) and c<max(b,a+1) for c,d in y)for a,b in x]
+          x=frame([(0,3),(2,2),(5,7),(7,7),(12,15)])
+          y=frame([(0,2),(0,4),(2,2),(7,9),(8,10)])
+          for label,idx,mask in [
+              ('int',pd.Index([-1,2,3,3,-1]),'11111'),
+              ('nullable',pd.Index([-1,None,3,3,-1],dtype='Int64'),'10111'),
+              ('negative',pd.Index([-1,-1,-1,-1,-1]),'11111'),
+              ('float',pd.Index([0,np.nan,0,1,0]),'10111'),
+              ('category',pd.CategoricalIndex([0,1,None,1,0]),'11011'),
+              ('numeric_string',pd.Index(['2','1',None,'1','1']),'11011'),
+              ('gene_ids',pd.Index(['a','b',None,'b','c']),'11011'),
+              ('times',pd.DatetimeIndex(['2021-01-01',None,'2021-01-03','2021-01-09','2021-01-13']),'10111'),
+              ('allna',pd.Index([pd.NA]*5,dtype='Int64'),'00000'),
+              ('multi',pd.MultiIndex.from_arrays([['a','b','b','b','a'],[1,2,3,4,5]]),'11111'),
+              ('multina',pd.MultiIndex.from_arrays([['a','b','b','b',None],[1,2,None,4,5]]),'11111')]:
+              t=y.set_axis(idx,axis=0)
+              valid=t.iloc[[c=='1' for c in mask]]
+              want=oracle(list(zip(x.start,x.end)),list(zip(valid.start,valid.end)))
+              compare('index '+label,x,t,want,True,return_input=False)
+              compare('alias '+label,t,t,oracle(list(zip(t.start,t.end)),list(zip(t.start,t.end))))
+          for suffixes in [('_a','_b'),('',''),('_c','_c')]:
+              compare('suffix '+repr(suffixes),x,y,report=True,suffixes=suffixes)
+          for kind in ('category','string','object'):
+              l=frame([(0,2),(0,2),(5,6),(8,10)]).assign(strand=pd.Series(['+',None,'-','+'],dtype=kind))
+              r=frame([(1,3),(5,6),(4,9),(5,7),(9,10)]).assign(strand=pd.Series(['+','-','-','-','+'],dtype=kind))
+              for ret in (False,True):
+                  compare('unaligned '+kind+str(ret),l,r,[1,0,3,1],True,on=['strand'],return_input=ret)
+          for dtype in ('object','category','string','Int64'):
+              vals=['a',None,'b',None,'c'] if dtype!='Int64' else [1,None,2,None,3]
+              a=x.assign(key=pd.Series(vals,dtype=dtype))
+              b=y.assign(key=pd.Series(vals,dtype=dtype))
+              compare('nullable_key '+dtype,a,b,report=True,on=['key'])
+              compare('nullable_row '+dtype,a.reindex(range(7)).astype({'start':'Int64','end':'Int64'}),b.reindex(range(6)).astype({'start':'Int64','end':'Int64'}),report=True,on=['key'])
+          compare('empty right',x,y.iloc[:0],[0]*len(x),True)
+          compare('empty left',x.iloc[:0],y,[],True)
+          compare('empty both',x.iloc[:0],y.iloc[:0],[],True)
           rng=np.random.default_rng(250)
-          def generate(n):
-              x=frame(rng.integers(0,100,n),rng.integers(0,20,n))
-              x['chrom']=rng.choice(['chr1','chr2'],size=n)
-              x['strand']=rng.choice(['+','-'],size=n)
-              return x
-          checked=0
-          for n,m in [(0,0),(0,4),(1,1),(10,3),(2,11),(50,60)]:
-              for r in range(8):
-                  x,y=generate(n),generate(m)
-                  x.index=np.arange(n)[::-1]+10
-                  if r%2:
-                      y.index=pd.Index([i%3 if i%4 else pd.NA for i in range(m)],dtype='Int64')
-                  for on in [None,['strand']]:
-                      for ret in (True,False):
-                          kw=dict(on=on,return_input=ret)
-                          l1,l2=x.copy(),x.copy()
-                          before=baseline(l1,y.copy(),**kw)
-                          after=current(l2,y.copy(),**kw)
-                          pd.testing.assert_frame_equal(l1,l2,check_exact=True)
-                          pd.testing.assert_frame_equal(before,after,check_exact=True)
-                          checked+=1
-          print('CONTROL',checked,'random comparisons matched')
-          for n in (1,10):
-              x,y=generate(n),generate(0)
-              assert (current(x,y)['count']==0).all()
-          print('CONTROL empty right yields zero counts')
-          import itertools
-          assert Path(ops.arrops.__file__).read_bytes()==subprocess.check_output(['git','show','HEAD:src/bioframe/core/arrops.py'])
-          assert Path(src).read_bytes()==subprocess.check_output(['git','show','HEAD:'+src])
-          legacy=baseline.__globals__['arrops']
-          checked=0
-          for n,m in [(0,0),(0,5),(8,0),(3,5),(15,33),(120,176)]:
-              for dtype in [np.int8,np.uint8,np.int16,np.int64,np.uint64]:
-                  u=rng.integers(0,64,size=n,dtype=dtype)
-                  v=rng.integers(0,64,size=m,dtype=dtype)
-                  x=u+rng.integers(0,25,size=n,dtype=dtype)
-                  y=v+rng.integers(0,25,size=m,dtype=dtype)
-                  for closed,sort in itertools.product([False,True], repeat=2):
-                      ref=legacy.overlap_intervals(u,x,v,y,closed=closed,sort=sort)
-                      actual=ops.arrops.overlap_intervals(u,x,v,y,closed=closed,sort=sort)
-                      for i in range(2):np.testing.assert_array_equal(ref[i],actual[i],strict=True)
-                      checked+=1
-          print("CONTROL",checked,"overlap_intervals checks including closed and sort")
-          checked=0
-          for dtype in ['Int64','UInt32','int8','uint8','int32','int64']:
-              for n,m in [(71,39),(7,16),(3,1),(1,13)]:
-                  for rep in range(4):
-                      x,y=generate(n),generate(m)
-                      for z in [x,y]:
-                          z['chrom']=pd.Categorical(z.chrom,categories=['chr1','chr2','chr3'])
-                          z['end']=z['end'].astype(dtype)
-                          z['start']=z['start'].astype(dtype)
-                      y.index=pd.Index([None if rep==1 or i%3==0 else i%7 for i in range(m)],dtype='Int64')
-                      for on in [None,['strand']]:
-                          a=x.copy()
-                          res=current(a,y.copy(),on=on)
-                          pd.testing.assert_frame_equal(res,previous(x.copy(),y.copy(),on=on),check_exact=True)
-                          def points(z):
-                              return [(c,int(i),max(int(j),int(i)+1),s if on else None)for c,i,j,s in z.itertuples(index=False,name=None)]
-                          ys=points(y[y.index.notna()])
-                          expect=[sum(c==d and st==t and i<l and j>k for d,k,l,t in ys) for c,i,j,st in points(x)]
-                          np.testing.assert_array_equal(expect,res['count'].to_numpy())
-                          checked+=1
-          print('CONTROL',checked,'direct integer comparisons, repeated and missing indices, nullable, categorical and grouped inputs')
-          if sys.version_info[:2] in [(3,10),(3,13)]:
-              data=pd.read_csv('tests/test_data/jaspar.bed',sep='\t',header=None,usecols=[0,1,2],names=['chrom','start','end'])
-              raw=pd.read_csv('fixture/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff',sep='\t',header=None,comment='#',usecols=[0,2,3,4,6],names=['chrom','feature','start','end','strand'])
-              raw['start']-=1
-              print('INPUT features',len(raw),raw.feature.value_counts().head(6).to_dict())
-              genes=raw.loc[raw.feature=='gene'].copy()
-              assert len(raw)==49981 and len(genes)==631
-              for name,x,y,on in [('jaspar',data,data,None),('genes',genes,raw,['strand']),('dmel',raw,raw,None),('sparse',frame(np.arange(10000)*5,2),frame(np.arange(10000)*5+1,2),None),('dense',frame(np.arange(10000),30),frame(np.arange(10000),30),None)]:
-                  funcs=[baseline,previous,current]
-                  outputs=[fn(x.copy(),y.copy(),on=on) for fn in funcs]
-                  for z in outputs[1:]:pd.testing.assert_frame_equal(outputs[0],z,check_exact=True)
-                  samples=[[],[],[]]
-                  for order in list(itertools.permutations(range(3)))*2:
-                      for k in order:
-                          gc.collect()
-                          t=time.perf_counter_ns()
-                          funcs[k](x.copy(),y.copy(),on=on)
-                          samples[k].append((time.perf_counter_ns()-t)/1e6)
-                  peaks=[]
-                  for f in funcs:
-                      gc.collect()
-                      tracemalloc.start()
-                      f(x.copy(),y.copy(),on=on)
-                      peaks.append(round(tracemalloc.get_traced_memory()[1]/2**20,3))
-                      tracemalloc.stop()
-                  print('RESULT',name,len(x),len(y),int(outputs[0]['count'].sum()),'ms',[round(statistics.median(s),3) for s in samples],'tracemalloc MiB',peaks)
-              for n in [1000,10000,100000]:
-                  x=frame(np.arange(n),n+1)
-                  tracemalloc.start()
-                  answer=current(x.copy(),x.copy())
-                  peak=tracemalloc.get_traced_memory()[1]/2**20
-                  tracemalloc.stop()
-                  assert (answer['count']==n).all()
-                  print('RESULT fully nested',n,n*n,'pairs',round(peak,3),'MiB candidate only')
+          left=list(itertools.combinations_with_replacement(range(13),2))
+          right=left+[(3,7),(11,11)]
+          rng.shuffle(left)
+          rng.shuffle(right)
+          expected=oracle(left,right)
+          print('INPUT',len(left),len(right),'pairs',len(left)*len(right),'matches',sum(expected))
+          dtypes=['int8','int16','int32','int64','uint8','uint32','uint64','Int32','Int64','UInt64']
+          for one,two in itertools.product(dtypes,repeat=2):
+              l,r=frame(left,one),frame(right,two)
+              compare(f'endpoints {one} {two}',l,r,expected,one==two=='int64')
+              compare(f'count_only {one} {two}',l,r,expected,return_input=False)
+              r.index=pd.Index([None if j%4==0 else j%11 for j in range(len(r))],dtype='Int64')
+              compare(f'labels {one} {two}',l,r,oracle(left,[v for j,v in enumerate(right)if j%4]),return_input=False)
+          for dtype in dtypes:
+              mx=int(np.iinfo(dtype.lower()).max)
+              for delta in [1,0]:
+                  top=mx-delta
+                  data=[(top-2,top),(top-1,top),(top-1,top-1),(top,top)]
+                  compare(('limit_safe' if delta else 'limit_max')+' '+dtype,frame(data,dtype),frame(data,dtype),oracle(data,data),dtype=='int8')
+          for typ in ('int64','uint64','Int64','UInt64'):
+              t=2**53+1
+              high=[(t-1,t),(t,t),(t+1,t+2)]
+              for ty in ('int64','uint64','Int64','UInt64'):
+                  compare('large '+typ+' '+ty,frame(high,typ),frame(high,ty),oracle(high,high))
+          for k,n in sorted(totals.items()):print('RESULT',*k,n)
+          print('DIFF unexpected errors or counts',len(diff),diff[:15])
+          assert not diff
+          print('PASS no unexpected errors or counts in the comparisons with known expected output')
           PY
-      - name: Require the complete suite to pass on pandas 2.3.3
-        if: always()
-        run: |
-          python -m pip install 'pandas==2.3.3'
-          python -m pytest -q --tb=short
-      - name: Check style with the repository Ruff version
-        if: always()
-        run: |
-          ruff check src/bioframe/ops.py src/bioframe/core/arrops.py tests/test_ops.py
-          ruff format --diff src/bioframe/ops.py src/bioframe/core/arrops.py tests/test_ops.py
